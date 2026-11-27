@@ -1,4 +1,123 @@
+import crypto from 'crypto';
+
 const WAITLIST_SECRET = process.env.WAITLIST_SECRET || '';
+const META_PIXEL_ID = process.env.META_PIXEL_ID || '1715325526899548';
+const META_CAPI_ACCESS_TOKEN = process.env.META_CAPI_ACCESS_TOKEN || '';
+
+function sha256(val) {
+  if (!val || typeof val !== 'string') return undefined;
+  const cleaned = val.trim().toLowerCase();
+  if (!cleaned) return undefined;
+  return crypto.createHash('sha256').update(cleaned, 'utf8').digest('hex');
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  cookieHeader.split(';').forEach((pair) => {
+    const idx = pair.indexOf('=');
+    if (idx > 0) {
+      const k = pair.slice(0, idx).trim();
+      const v = pair.slice(idx + 1).trim();
+      out[k] = decodeURIComponent(v);
+    }
+  });
+  return out;
+}
+
+async function sendMetaCapiEvents({
+  baseEventId,
+  isEmail,
+  contact,
+  normalizedPhone,
+  gender,
+  city,
+  region,
+  country,
+  clientIp,
+  userAgent,
+  pageUrl,
+  source,
+  waitlistNum,
+  fbp,
+  fbc
+}) {
+  if (!META_CAPI_ACCESS_TOKEN || !META_PIXEL_ID) return;
+
+  const userData = {};
+  if (isEmail && contact) {
+    userData.em = [sha256(contact)];
+    userData.external_id = [sha256(contact)];
+  } else if (normalizedPhone) {
+    userData.ph = [sha256(normalizedPhone)];
+    userData.external_id = [sha256(normalizedPhone)];
+  }
+  if (gender === 'Woman') userData.ge = [sha256('f')];
+  else if (gender === 'Man') userData.ge = [sha256('m')];
+
+  if (city) {
+    const cleanCity = city.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (cleanCity) userData.ct = [sha256(cleanCity)];
+  }
+  if (region) {
+    const cleanRegion = region.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (cleanRegion) userData.st = [sha256(cleanRegion)];
+  }
+  if (country) {
+    const cleanCountry = (country.toLowerCase() === 'india' || country.toLowerCase() === 'in')
+      ? 'in'
+      : country.toLowerCase().slice(0, 2);
+    if (cleanCountry) userData.country = [sha256(cleanCountry)];
+  }
+  if (clientIp) userData.client_ip_address = clientIp;
+  if (userAgent) userData.client_user_agent = userAgent;
+  if (fbp) userData.fbp = fbp;
+  if (fbc) userData.fbc = fbc;
+
+  const eventTime = Math.floor(Date.now() / 1000);
+  const customData = {
+    content_name: 'Bangalore Beta Waitlist',
+    status: 'completed',
+    source: source || 'Bangalore Beta',
+    waitlist_number: waitlistNum
+  };
+
+  const payload = {
+    data: [
+      {
+        event_name: 'CompleteRegistration',
+        event_time: eventTime,
+        event_id: `${baseEventId}_reg`,
+        action_source: 'website',
+        event_source_url: pageUrl || 'https://blindly.date/',
+        user_data: userData,
+        custom_data: customData
+      },
+      {
+        event_name: 'Lead',
+        event_time: eventTime,
+        event_id: `${baseEventId}_lead`,
+        action_source: 'website',
+        event_source_url: pageUrl || 'https://blindly.date/',
+        user_data: userData,
+        custom_data: customData
+      }
+    ]
+  };
+
+  try {
+    await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(META_PIXEL_ID)}/events?access_token=${encodeURIComponent(META_CAPI_ACCESS_TOKEN)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    );
+  } catch (err) {
+    console.error('Error sending Meta CAPI event:', err);
+  }
+}
 
 // In-memory sliding-window IP rate limiter
 const ipHits = new Map();
@@ -143,13 +262,21 @@ export default async function handler(req, res) {
   const contact = sanitizeField(rawContact, isEmail);
 
   const scriptUrl = process.env.WAITLIST_GOOGLE_SCRIPT_URL || '';
+  const normalizedPhone = isPhone ? (cleanPhone.startsWith('91') ? cleanPhone : ('91' + cleanPhone.slice(-10))) : '';
+  const sourceName = sanitizeField(body.source || 'Waitlist Modal');
+  const pageUrl = sanitizeField(body.page || referer || 'https://blindly.date/');
+  const userAgent = sanitizeField(body.ua || req.headers['user-agent'] || '');
+  const cookies = parseCookies(req.headers['cookie'] || '');
+  const fbp = sanitizeField(body.fbp || cookies._fbp || '');
+  const fbc = sanitizeField(body.fbc || cookies._fbc || '');
+  const baseEventId = sanitizeField(body.eventId || ('wl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10)));
 
   // Build secure payload with secret authorization token
   const payloadToGoogle = {
     secret: WAITLIST_SECRET, // Protected shared secret
     contact: contact,
     email: isEmail ? contact : '',
-    phone: isPhone ? (cleanPhone.startsWith('91') ? cleanPhone : ('91' + cleanPhone.slice(-10))) : '',
+    phone: normalizedPhone,
     gender: gender,
     Gender: gender,
     location: locString,
@@ -168,9 +295,9 @@ export default async function handler(req, res) {
     Longitude: longitude,
     ip: ip,
     IP: ip,
-    source: sanitizeField(body.source || 'Waitlist Modal'),
-    page: sanitizeField(body.page || referer),
-    ua: sanitizeField(body.ua || req.headers['user-agent'] || ''),
+    source: sourceName,
+    page: pageUrl,
+    ua: userAgent,
     timestamp: new Date().toISOString()
   };
 
@@ -188,10 +315,32 @@ export default async function handler(req, res) {
 
       if (googleRes.ok) {
         const data = await googleRes.json();
+        const confirmedNum = Number(data.num) || 4236;
+        const isExisting = !!data.existing;
+        if (!isExisting) {
+          await sendMetaCapiEvents({
+            baseEventId,
+            isEmail,
+            contact,
+            normalizedPhone,
+            gender,
+            city,
+            region,
+            country,
+            clientIp,
+            userAgent,
+            pageUrl,
+            source: sourceName,
+            waitlistNum: confirmedNum,
+            fbp,
+            fbc
+          });
+        }
         return res.status(200).json({
           ok: true,
-          num: Number(data.num) || 4236,
-          existing: !!data.existing,
+          num: confirmedNum,
+          existing: isExisting,
+          eventId: baseEventId,
           contact: contact,
           location: locString,
           city: city,
@@ -206,10 +355,28 @@ export default async function handler(req, res) {
 
   // Fallback response if Google Apps Script is momentarily unreachable
   const fallbackNum = 4236 + Math.floor(Math.random() * 20);
+  await sendMetaCapiEvents({
+    baseEventId,
+    isEmail,
+    contact,
+    normalizedPhone,
+    gender,
+    city,
+    region,
+    country,
+    clientIp,
+    userAgent,
+    pageUrl,
+    source: sourceName,
+    waitlistNum: fallbackNum,
+    fbp,
+    fbc
+  });
   return res.status(200).json({
     ok: true,
     num: fallbackNum,
     existing: false,
+    eventId: baseEventId,
     contact: contact,
     location: locString,
     city: city,
